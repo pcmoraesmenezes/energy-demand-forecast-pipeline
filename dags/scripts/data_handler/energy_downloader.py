@@ -1,35 +1,18 @@
-from core.basic_configs import BASE_URL, EXTENSION
+import io
+import logging
 
 import pandas as pd
 import requests
-import io
 
+from core.basic_configs import ONS_LOAD_URL
 
-import logging
-
-logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 
-def build_url(desired_year: int) -> str:
-    logger.info(f'Building URL for year: {desired_year}')
-    return f'{BASE_URL}{desired_year}{EXTENSION}'
-
-
-def download_energy_data(desired_year: int) -> pd.DataFrame:
-    url = build_url(desired_year)
-    logger.info(f'Downloading data from URL: {url}')
-    
-    response = requests.get(url)
-    logger.info(f'Download completed with status code: {response.status_code}')
+def download_energy_data(year: int) -> pd.DataFrame:
+    """Hourly load of a year, by subsystem, from the ONS open data portal."""
+    url = ONS_LOAD_URL.format(year=year)
+    logger.info("Downloading %s", url)
+    response = requests.get(url, timeout=60)
     response.raise_for_status()
-    
-    logger.info('Reading data into DataFrame')
-    
-    csv_content = response.content.decode('utf-8')
-    data = pd.read_csv(io.StringIO(csv_content), sep=';')
-    
-    
-    logger.info('Data successfully read into DataFrame')
-    
-    return data
+    return pd.read_csv(io.StringIO(response.content.decode("utf-8")), sep=";", parse_dates=["din_instante"])

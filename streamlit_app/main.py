@@ -13,6 +13,9 @@ HISTORICAL_DATA_PATH = "/app/data/energy_data.csv"
 FORECAST_DATA_PATH = "/app/data/processed/latest_forecast.csv"
 MLFLOW_URI = os.getenv("MLFLOW_TRACKING_URI", "http://mlflow:5000")
 EXPERIMENT_NAME = "Energy_Demand_Forecasting_Prophet"
+MWH_PER_GWH = 1000
+ACCENT = "#F2B135"
+NEUTRAL = "#4D5662"
 
 
 st.set_page_config(
@@ -59,7 +62,7 @@ st.markdown("""
     }
     .metric-delta {
         font-size: 14px;
-        color: #3FB950;
+        color: #9198A1;
     }
     h1, h2, h3 {
         font-family: 'Inter', sans-serif;
@@ -91,8 +94,8 @@ def load_combined_data() -> tuple[pd.DataFrame, pd.DataFrame]:
             
             if 'year' in df_temp.columns and 'week' in df_temp.columns:
                 df_temp['ds'] = pd.to_datetime(
-                    df_temp['year'].astype(str) + '-' + df_temp['week'].astype(str) + '-1',
-                    format='%Y-%W-%w',
+                    df_temp['year'].astype(str) + '-' + df_temp['week'].astype(str).str.zfill(2) + '-1',
+                    format='%G-%V-%u',
                     errors='coerce'
                 )
             
@@ -108,6 +111,7 @@ def load_combined_data() -> tuple[pd.DataFrame, pd.DataFrame]:
                 df_temp['type'] = 'Historical'
                 df_temp = df_temp.sort_values('ds')
                 df_hist = df_temp[['ds', 'y', 'type']].copy()
+                df_hist['y'] /= MWH_PER_GWH
             else:
                 st.error(f"CSV Structure Error. Found columns: {list(df_temp.columns)}")
 
@@ -119,9 +123,8 @@ def load_combined_data() -> tuple[pd.DataFrame, pd.DataFrame]:
             df_forecast = pd.read_csv(FORECAST_DATA_PATH)
             df_forecast['ds'] = pd.to_datetime(df_forecast['ds'])
             df_forecast['type'] = 'Forecast'
-            
-            if 'yhat_lower' not in df_forecast.columns: df_forecast['yhat_lower'] = df_forecast['yhat'] * 0.95
-            if 'yhat_upper' not in df_forecast.columns: df_forecast['yhat_upper'] = df_forecast['yhat'] * 1.05
+            df_forecast[['yhat', 'yhat_lower', 'yhat_upper']] /= MWH_PER_GWH
+
         except Exception as e:
             st.error(f"Error reading forecast file: {e}")
 
@@ -150,7 +153,7 @@ def get_mlflow_metadata() -> mlflow.entities.Run | None:
         return None
 
 
-def display_kpi_card(label, value, subtext=None, color_bar="#3FB950"):
+def display_kpi_card(label, value, subtext=None, color_bar=NEUTRAL):
     st.markdown(f"""
     <div class="metric-card-container" style="border-left: 4px solid {color_bar};">
         <div class="metric-label">{label}</div>
@@ -170,45 +173,51 @@ with st.sidebar:
         min_date = df_hist['ds'].min().date()
         max_date = (df_forecast['ds'].max() if not df_forecast.empty else df_hist['ds'].max()).date()
         
-        start_date = st.date_input("Start Date", value=max_date - timedelta(days=90), min_value=min_date, max_value=max_date)
+        start_date = st.date_input("Start Date", value=max_date - timedelta(days=365), min_value=min_date, max_value=max_date)
         end_date = st.date_input("End Date", value=max_date, min_value=min_date, max_value=max_date)
     else:
         start_date, end_date = None, None
 
     st.markdown("### Visualization Layers")
-    show_confidence = st.toggle("Show Confidence Interval (95%)", value=True)
+    show_confidence = st.toggle("Show Prediction Interval (80%)", value=True)
     show_history = st.toggle("Show Historical Data", value=True)
     
     st.markdown("---")
-    st.caption("v.2.1.0 • Powered by Prophet")
+    st.caption("Load: ONS. Weather: Open-Meteo. Model: Prophet.")
 
 col_title, col_status = st.columns([3, 1])
 with col_title:
-    st.title("Demand Monitoring")
-    st.markdown("#### Predictive Energy Intelligence")
+    st.title("Brazilian Power Load")
+    st.markdown("#### Weekly energy, history and next week")
 
 latest_run = get_mlflow_metadata()
 
 kpi1, kpi2, kpi3, kpi4 = st.columns(4)
 
+metrics = latest_run.data.metrics if latest_run else {}
+
+
+def percent(name):
+    return f"{metrics[name]:.1f}%" if name in metrics else "--"
+
+
 with kpi1:
-    model_ver = latest_run.data.tags.get("mlflow.runName", "N/A") if latest_run else "Offline"
-    display_kpi_card("Model Version", model_ver, "Production", "#238636")
+    if not df_forecast.empty:
+        week = df_forecast['ds'].iloc[-1]
+        display_kpi_card("Next week", f"{df_forecast['yhat'].iloc[-1]:,.0f} GWh", f"From {week:%b %d, %Y}", ACCENT)
+    else:
+        display_kpi_card("Next week", "--", "Run next_week_forecast", ACCENT)
 
 with kpi2:
-    mae = f"{latest_run.data.metrics.get('training_mae', 0):.0f} MW" if latest_run else "0 MW"
-    display_kpi_card("Mean Error (MAE)", mae, "Training Accuracy", "#A371F7")
+    display_kpi_card("Model error", percent("backtest_mape"), "MAPE, weeks not used in training")
 
 with kpi3:
-    rmse = f"{latest_run.data.metrics.get('training_rmse', 0):.0f} MW" if latest_run else "0 MW"
-    display_kpi_card("RMSE", rmse, "Outlier Sensitivity", "#F778BA")
+    display_kpi_card("Error of a simple rule", percent("rule_last_complete_week_mape"), "Repeating the last complete week")
 
 with kpi4:
-    if not df_forecast.empty:
-        avg_val = f"{df_forecast['yhat'].mean():.0f} MW"
-        display_kpi_card("Forecasted Load", avg_val, "Period Average", "#29B5E8")
-    else:
-        display_kpi_card("Forecasted Load", "--", "No Data", "#29B5E8")
+    params = latest_run.data.params if latest_run else {}
+    display_kpi_card("Trained on", f"{params['weeks']} weeks" if "weeks" in params else "--",
+                     f"Up to {params['last_week']}" if "last_week" in params else "Run train_energy_demand_prophet")
 
 st.markdown("###") 
 
@@ -228,32 +237,29 @@ else:
             x=df_hist_filtered['ds'], 
             y=df_hist_filtered['y'],
             mode='lines',
-            name='Actual History',
-            line=dict(color='#424242', width=1.5),
-            hovertemplate='%{y:.0f} MW<extra>History</extra>'
-        ))
-
-    if show_confidence and not df_forecast_filtered.empty:
-        fig.add_trace(go.Scatter(
-            x=pd.concat([df_forecast_filtered['ds'], df_forecast_filtered['ds'][::-1]]),
-            y=pd.concat([df_forecast_filtered['yhat_upper'], df_forecast_filtered['yhat_lower'][::-1]]),
-            fill='toself',
-            fillcolor='rgba(41, 181, 232, 0.1)',
-            line=dict(color='rgba(0,0,0,0)'),
-            hoverinfo="skip",
-            showlegend=False,
-            name='Uncertainty'
+            name='Actual load',
+            line=dict(color='#9198A1', width=2.5),
+            hovertemplate='%{y:,.0f} GWh<extra>History</extra>'
         ))
 
     if not df_forecast_filtered.empty:
+        interval = dict(
+            type='data',
+            symmetric=False,
+            array=df_forecast_filtered['yhat_upper'] - df_forecast_filtered['yhat'],
+            arrayminus=df_forecast_filtered['yhat'] - df_forecast_filtered['yhat_lower'],
+            thickness=2,
+            width=8,
+        )
         fig.add_trace(go.Scatter(
-            x=df_forecast_filtered['ds'], 
+            x=df_forecast_filtered['ds'],
             y=df_forecast_filtered['yhat'],
             mode='lines+markers',
-            name='AI Forecast',
-            line=dict(color='#29B5E8', width=3),
-            marker=dict(size=6, color='#29B5E8', symbol='circle'),
-            hovertemplate='%{y:.0f} MW<extra>Forecast</extra>'
+            name='Forecast',
+            line=dict(color=ACCENT, width=3),
+            marker=dict(size=12, color=ACCENT),
+            error_y=interval if show_confidence else None,
+            hovertemplate='%{y:,.0f} GWh<extra>Forecast</extra>'
         ))
 
     fig.update_layout(
@@ -267,13 +273,13 @@ else:
             gridcolor='#30363D',
             showline=True,
             linecolor='#30363D',
-            rangeslider=dict(visible=True, thickness=0.05, bgcolor='#161B22')
+            rangeslider=dict(visible=False)
         ),
         yaxis=dict(
             showgrid=True, 
             gridcolor='#30363D', 
             zeroline=False,
-            title="Megawatts (MW)"
+            title="GWh per week"
         ),
         legend=dict(
             orientation="h",
@@ -290,14 +296,12 @@ else:
 
     st.markdown("###")
     
-    tab1, tab2 = st.tabs(["📋 Detailed Data", "📊 Drift Analysis"])
-    
-    with tab1:
+    with st.container():
         col_data, col_actions = st.columns([4, 1])
         with col_data:
             if not df_forecast.empty:
                 display_df = df_forecast[['ds', 'yhat', 'yhat_lower', 'yhat_upper']].copy()
-                display_df.columns = ['Date', 'Forecast (MW)', 'Lower Bound', 'Upper Bound']
+                display_df.columns = ['Date', 'Forecast (GWh)', 'Lower Bound', 'Upper Bound']
                 st.dataframe(
                     display_df.head(100), 
                     hide_index=True, 
@@ -318,6 +322,3 @@ else:
                     mime='text/csv',
                     use_container_width=True
                 )
-
-    with tab2:
-        st.info("Data Drift Detection module under development.")

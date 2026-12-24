@@ -1,72 +1,43 @@
-from scripts.data_handler.energy_downloader import download_energy_data
-
-
-import pandas as pd
 import logging
 import os
 
+import pandas as pd
 
-logging.basicConfig(level=logging.INFO)
+from scripts.data_handler.energy_downloader import download_energy_data
+
 logger = logging.getLogger(__name__)
 
+HOURS_IN_WEEK = 168
+COLUMNS = ["year", "week", "val_cargaenergiahomwmed"]
 
-def update_new_data(existing_data: pd.DataFrame, year: int, file_path: str = '/opt/airflow/data/energy_data.csv') -> None:
-    logger.info(f'Updating data for year: {year}')
-    
-    last_week = 0
-    
-    if not existing_data.empty:
-        subset_year = existing_data[existing_data['year'] == year]
-        
-        if not subset_year.empty:
-            last_week = subset_year['week'].max()
-            logger.info(f'Last week in existing data for year {year}: {last_week}')
-        else:
-            logger.info(f'Year {year} not found in existing data. Starting from week 0.')
-    else:
-        logger.info('Existing data is empty. Starting from scratch.')
 
-    new_data_full = pre_build_new_data(year)
-    
-    new_records = new_data_full[new_data_full['week'] > last_week]
-    
-    if new_records.empty:
-        logger.info(f'No new data found for year {year} after week {last_week}.')
-        return None
+def to_weekly_load(hourly: pd.DataFrame) -> pd.DataFrame:
+    """Sums the hourly load by ISO week and drops the weeks that are not complete."""
+    iso = hourly["din_instante"].dt.isocalendar()
+    weekly = (
+        hourly.assign(year=iso.year.astype(int), week=iso.week.astype(int))
+        .groupby(["year", "week"], as_index=False)
+        .agg(hours=("din_instante", "nunique"), val_cargaenergiahomwmed=("val_cargaenergiahomwmed", "sum"))
+    )
+    return weekly.loc[weekly["hours"] == HOURS_IN_WEEK, COLUMNS].reset_index(drop=True)
 
-    logger.info(f'Found {len(new_records)} new records to append.')
 
-    updated_df = pd.concat([existing_data, new_records], ignore_index=True)
-    
-    updated_df = updated_df.sort_values(by=['year', 'week'])
+def merge_new_weeks(existing: pd.DataFrame, new: pd.DataFrame) -> pd.DataFrame:
+    """Adds new weeks and replaces the ones ONS has revised."""
+    if existing.empty:
+        return new.reset_index(drop=True)
+    merged = pd.concat([existing[COLUMNS], new[COLUMNS]])
+    return merged.drop_duplicates(["year", "week"], keep="last").sort_values(["year", "week"]).reset_index(drop=True)
 
+
+def update_dataset(years: list[int], file_path: str) -> pd.DataFrame:
+    """Downloads the given years and updates the weekly dataset on disk."""
+    # Years are joined before the weekly sum because the week of New Year is split between two files.
+    hourly = pd.concat([download_energy_data(year) for year in years])
+    existing = pd.read_csv(file_path) if os.path.exists(file_path) else pd.DataFrame(columns=COLUMNS)
+
+    dataset = merge_new_weeks(existing, to_weekly_load(hourly))
     os.makedirs(os.path.dirname(file_path), exist_ok=True)
-    
-    try:
-        updated_df.to_csv(file_path, index=False)
-        logger.info(f'Successfully saved updated dataset to: {file_path}')
-    except Exception as e:
-        logger.error(f'Failed to save file at {file_path}. Error: {e}')
-        raise e
-
-    return None
-        
-        
-def pre_build_new_data(year: int) -> pd.DataFrame:
-    
-    logger.info(f'Pre-building new data for year: {year}')
-    data = download_energy_data(year)
-    
-    data['din_instante'] = pd.to_datetime(data['din_instante'])
-    
-    iso_data = data['din_instante'].dt.isocalendar()
-    data['year'] = iso_data.year
-    data['week'] = iso_data.week
-    
-    weekly_data = data.groupby(['year', 'week'])['val_cargaenergiahomwmed'].sum().reset_index()
-    
-    logger.info('Data successfully pre-processed to weekly format with year metadata')
-    
-    df = weekly_data[['year', 'week', 'val_cargaenergiahomwmed']]
-    return df
-    
+    dataset.to_csv(file_path, index=False)
+    logger.info("Dataset has %d weeks, %d before the update", len(dataset), len(existing))
+    return dataset

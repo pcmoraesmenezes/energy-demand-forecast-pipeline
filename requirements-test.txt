@@ -1,0 +1,4 @@
+holidays==0.84
+pandas==2.3.3
+pytest==9.0.2
+requests==2.32.5

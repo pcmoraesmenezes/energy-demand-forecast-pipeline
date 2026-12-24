@@ -1,118 +1,92 @@
-# Energy Demand Forecast Pipeline
+# energy-demand-forecast-pipeline
 
-This project implements an end-to-end Machine Learning pipeline designed to forecast the weekly energy load demand for the Brazilian territory. The architecture prioritizes MLOps best practices, including automated data ingestion, model versioning, experiment tracking, and a visualization dashboard.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/header-dark.png">
+  <img src="docs/images/header-light.png" alt="Actual weekly load and forecast over 52 weeks. The model has a mean error of 2.24%, against 2.80% for repeating the last complete week" width="846">
+</picture>
 
-The core objective is to demonstrate a robust architecture for Model Lifecycle Management rather than maximizing statistical accuracy through extensive hyperparameter tuning.
+Forecasts how much electricity Brazil will use next week. Airflow downloads the hourly load published by the grid operator (ONS) and the weather, Prophet makes the forecast, MLflow keeps every training run, and a Streamlit dashboard shows the result.
 
-## Architecture Overview
+## Is the model worth it?
 
-The system operates as a fully containerized environment orchestrated by Docker.
+It has to beat a rule anyone could follow: next week will be like the last complete one. Mean absolute percentage error over 52 weeks, December 2025 to December 2026:
 
-1.  **Orchestration (Airflow):** Manages the ETL process, model training triggers, and forecasting schedules.
-2.  **Experiment Tracking (MLflow):** Tracks model parameters, metrics (MAE, RMSE), and artifacts. Acts as the Model Registry.
-3.  **Forecasting Engine:** Uses Facebook Prophet with external regressors (weather data, holidays, and pandemic flags).
-4.  **Visualization (Streamlit):** Consumes the latest forecast and historical data to present a business-facing dashboard.
+| | Error |
+|---|---|
+| **Model** | **2.24%** |
+| Same model, without the recent load | 2.51% |
+| Repeating the last complete week | 2.80% |
+| Repeating the same week of last year | 4.76% |
 
-## Tech Stack
+Each week was forecast by a model trained only on what was known at the time. When you forecast next week, the current one is still running, so the most recent load the model can use is from two weeks before the target. The version with the recent load was chosen on the 52 weeks before these, where it also did better (1.92% against 2.22%).
 
-* **Python 3.12**
-* **Apache Airflow 3.1.3** (Orchestration)
-* **MLflow** (Experiment Tracking & Model Registry)
-* **Streamlit** (Data Visualization)
-* **Facebook Prophet** (Time Series Forecasting)
-* **Docker & Docker Compose** (Containerization)
-* **PostgreSQL & Redis** (Backend services)
+Two caveats. The test uses the temperature that was observed, so the error of a real weather forecast comes on top. And the 80% interval is too narrow: it contained the actual load in only about half of the weeks.
 
-## Project Structure
+![Dashboard with the forecast of the coming week, the error of the model and the load of the last year](docs/images/dashboard.png)
 
-```text
-.
-├── dags/                       # Airflow DAGs (ETL, Training, Forecasting)
-│   ├── scripts/                # Core logic for data handling and modeling
-│   └── models/                 # Serialized model artifacts
-├── streamlit_app/              # Dashboard application source code
-├── docker-compose.yaml         # Container orchestration config
-└── requirements.txt            # Python dependencies
-````
+## How it works
 
-## Getting Started
+```mermaid
+flowchart LR
+    ONS[Hourly load<br/>ONS] --> U[update_energy_data_weekly]
+    U --> D[(Weekly dataset)]
+    D --> T[train_energy_demand_prophet]
+    W[Weather<br/>Open-Meteo] --> T
+    T --> M[MLflow]
+    T --> F[next_week_forecast]
+    W --> F
+    D --> F
+    F --> S[Streamlit dashboard]
+    M --> S
+```
 
-### Prerequisites
+| Workflow | What it does |
+|---|---|
+| `update_energy_data_weekly` | Every Monday, adds the weeks that are complete and replaces the ones ONS has revised |
+| `train_energy_demand_prophet` | Measures the model on the last 52 weeks, trains it on everything and registers it in MLflow |
+| `next_week_forecast` | Forecasts the coming week with the last trained model |
 
-  * Docker Engine
-  * Docker Compose
+The model uses the yearly seasonality and trend of Prophet, plus four variables: holidays in the week, the pandemic period, the average maximum temperature of eight cities weighted by regional load, and the load of two weeks before. Training and forecasting build them with the same functions, in `dags/scripts/features.py`.
 
-### Installation & Execution
+## Running it
 
-1.  Clone the repository:
+You need Docker with about 4 GB of memory.
 
-    ```bash
-    git clone https://github.com/pcmoraesmenezes/energy-demand-forecast-pipeline
-    cd energy-demand-forecast-pipeline
-    ```
+```bash
+git clone https://github.com/pcmoraesmenezes/energy-demand-forecast-pipeline
+cd energy-demand-forecast-pipeline
+echo "AIRFLOW_UID=$(id -u)" > .env
+docker compose up -d --build
+```
 
-2.  Build and start the services:
+| Service | Address |
+|---|---|
+| Airflow | http://localhost:8080 (`airflow` / `airflow`) |
+| MLflow | http://localhost:5000 |
+| Dashboard | http://localhost:8501 |
 
-    ```bash
-    docker-compose up -d --build
-    ```
+In Airflow, turn the three workflows on and trigger them in this order:
 
-    *Note: This command builds the custom Airflow and Streamlit images and starts Postgres, Redis, MLflow, Airflow, and the Dashboard.*
+1. `update_energy_data_weekly`, with `first_year` set to 2016 to load the history
+2. `train_energy_demand_prophet`
+3. `next_week_forecast`
 
-3.  Verify running containers:
+## Tests
 
-    ```bash
-    docker-compose ps
-    ```
+```bash
+uv run --no-project --python 3.12 --with-requirements requirements-test.txt pytest
+```
 
-## Accessing Services
+They cover the mistakes that are easy to make with weekly data: weeks that belong to another year, weeks still running, temperature paired with the wrong week, and using a load that would not be known yet.
 
-Once the containers are up and healthy, access the interfaces via your browser:
+## Where things are
 
-| Service | URL | Default Credentials |
-| :--- | :--- | :--- |
-| **Apache Airflow** | `http://localhost:8080` | User: `airflow` / Pass: `airflow` |
-| **MLflow UI** | `http://localhost:5000` | N/A |
-| **Streamlit Dashboard** | `http://localhost:8501` | N/A |
+| Folder | Content |
+|---|---|
+| `dags/` | The three workflows |
+| `dags/scripts/` | Download, features, training, evaluation and forecast |
+| `streamlit_app/` | The dashboard |
+| `notebooks/` | First exploration of the data |
+| `tests/` | Tests of the dataset and of the features |
 
-## Pipelines (DAGs)
-
-The system is driven by three main Airflow DAGs:
-
-1.  **`update_energy_data_weekly`**:
-
-      * Runs weekly (Mondays).
-      * Downloads the latest energy load CSV from the ONS (Operador Nacional do Sistema Elétrico) open data portal.
-      * Pre-processes and appends new data to the local dataset.
-
-2.  **`train_energy_demand_prophet`**:
-
-      * Triggered to retrain the model with the most recent data.
-      * Performs feature engineering (weather integration via OpenMeteo API, holiday flagging).
-      * Trains a Prophet model and logs metrics/artifacts to MLflow.
-
-3.  **`next_week_forecast`**:
-
-      * Loads the latest production model from MLflow.
-      * Generates the forecast for the upcoming week.
-      * Updates the data source used by the Streamlit dashboard.
-
-## Dashboard Features
-
-The Streamlit application serves as the consumption layer for the pipeline results. Key features include:
-
-  * **KPI Monitoring:** Displays current model version, training MAE/RMSE, and forecasted load.
-  * **Interactive Plot:** Visualizes historical data vs. predicted values with confidence intervals.
-  * **Data Export:** Allows users to download the forecast data as CSV.
-  * **MLflow Integration:** dynamically fetches model metadata (version and metrics) directly from the tracking server.
-
-## Model & Limitations
-
-**Model Used:** Facebook Prophet.
-**Features:**
-
-  * `ds` (Date), `y` (Energy Load).
-  * **Regressors:** Weighted average temperature (Brazil), National Holidays, Pandemic Period Flag.
-
-**Disclaimer:**
-This project focuses on the **MLOps pipeline construction**, containerization, and tool integration (Airflow/MLflow). Extensive hyperparameter tuning, model selection comparison, and deep statistical optimization were explicitly out of scope. The model parameters are set to reasonable defaults to demonstrate the flow.
+Data: [ONS open data](https://dados.ons.org.br/) and [Open-Meteo](https://open-meteo.com/).

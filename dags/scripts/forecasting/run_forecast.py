@@ -1,31 +1,29 @@
-from scripts.forecasting.pre_process_income_data import PreprocessNextWeekForecast
-
+from typing import Optional
 
 import pandas as pd
 from prophet.serialize import model_from_json
 
-import logging
+from core.basic_configs import WEATHER_FORECAST_API
+from scripts.features import (
+    REGRESSORS, add_calendar_flags, add_recent_load, next_week_start, to_prophet_format, weekly_temperature,
+)
+from scripts.weather import daily_max_temperature
 
 
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger(__name__)
+def build_next_week(dataset: pd.DataFrame, reference_date: Optional[str] = None) -> pd.DataFrame:
+    """The coming week with its regressors, using the weather forecast."""
+    monday = next_week_start(pd.Timestamp(reference_date) if reference_date else pd.Timestamp.today())
+    daily = daily_max_temperature(WEATHER_FORECAST_API, monday, monday + pd.Timedelta(days=6))
+
+    week = add_calendar_flags(pd.DataFrame({"ds": [monday]})).merge(weekly_temperature(daily), on="ds")
+    week = add_recent_load(week, history=to_prophet_format(dataset))
+    missing = week[REGRESSORS].columns[week[REGRESSORS].isna().any()].tolist()
+    if missing:
+        raise ValueError(f"No data for {missing} in the week of {monday.date()}. Update the dataset first.")
+    return week
 
 
-def run_forecast(reference_date: str = None, model_path: str = '/opt/airflow/dags/models/prophet/prophet_with_metrics.json') -> pd.DataFrame:
-    logger.info('Starting forecasting')
-    
-    pnwf = PreprocessNextWeekForecast(reference_date=reference_date)
-    
-    future_dataframe = pnwf.pipeline()
-    logger.info(f'Future dataframe obtained')
-    
-    logger.info('Getting pre treined model.')
-    
-    with open(model_path, 'r') as fin:
-        model = model_from_json(fin.read())    
-    
-    return model.predict(future_dataframe)
-    
-    
-if __name__ == "__main__":
-    print(run_forecast(model_path='models/prophet/prophet_with_metrics.json'))
+def run_forecast(model_path: str, dataset: pd.DataFrame, reference_date: Optional[str] = None) -> pd.DataFrame:
+    with open(model_path) as file:
+        model = model_from_json(file.read())
+    return model.predict(build_next_week(dataset, reference_date))
